@@ -1,0 +1,979 @@
+--[[
+    ONLINE DUH HUB FOR UPLOADS (testing) - RETRO STYLE
+    - Page "upload": đặt tên, mô tả, icon (rbxassetid://...), dán script rồi upload
+    - Page "posts": hiện script của mọi người dùng GUI này + của chính bạn
+      * Mỗi page 50 script, cũ ở trên -> mới ở hàng cuối. Có Prev / Next + số page.
+    - Page "favourites": các post của người khác mà bạn đã Favourite (lưu local)
+    - Search theo title, Edit (tên / mô tả / icon / source) cho post của bạn
+    - Chỉ copy / edit / delete được script do CHÍNH BẠN upload
+    - Post của người khác có nút Favourite; post của bạn thì không có
+    - Danh sách chỉ tải tên/mô tả/icon (nhẹ). Source chỉ tải khi bấm Execute / Copy / Edit.
+    - Chia sẻ giữa các thiết bị cần 1 database online (Firebase Realtime Database).
+      Điền DATABASE_URL bên dưới. Để trống = chỉ lưu local trên máy bạn.
+
+    Cấu trúc database:
+      /scripts/<id>  = { name, description, icon, author, userId, time }
+      /sources/<id>  = { source = "..." }
+    (Rules Firebase cần cho phép đọc/ghi cả /scripts và /sources)
+]]
+
+local DATABASE_URL = "" -- vd: "https://ten-project-default-rtdb.firebaseio.com"
+local REFRESH_EVERY = 15 -- giây, tự refresh Library
+local MAX_LIST = 500     -- tải tối đa N script mới nhất (chia thành các page)
+local PAGE_SIZE = 50     -- số script mỗi page
+local HUB_TITLE = "ONLINE DUH HUB FOR UPLOADS (testing)"
+
+------------------------------------------------------------------
+-- Services / helpers
+------------------------------------------------------------------
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+local ContentProvider = game:GetService("ContentProvider")
+local CoreGui = game:GetService("CoreGui")
+local LocalPlayer = Players.LocalPlayer
+
+local request = (syn and syn.request) or (http and http.request) or http_request or request
+local DB = DATABASE_URL:gsub("/+$", "")
+local ONLINE = DB ~= "" and request ~= nil
+
+local function getParent()
+    local ok, ui = pcall(function() return gethui and gethui() end)
+    if ok and ui then return ui end
+    local ok2 = pcall(function() return CoreGui.Name end)
+    if ok2 then return CoreGui end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local old = getParent():FindFirstChild("ScriptHubGUI")
+if old then old:Destroy() end
+
+local function new(class, props, children)
+    local obj = Instance.new(class)
+    for k, v in pairs(props or {}) do obj[k] = v end
+    for _, c in ipairs(children or {}) do c.Parent = obj end
+    return obj
+end
+
+-- Chỉ dùng đen / xám
+local C = {
+    bg = Color3.fromRGB(10, 10, 10),
+    face = Color3.fromRGB(46, 46, 46),   -- mặt cửa sổ kiểu retro
+    panel = Color3.fromRGB(38, 38, 38),
+    field = Color3.fromRGB(16, 16, 16),  -- ô nhập (lõm)
+    btn = Color3.fromRGB(62, 62, 62),
+    active = Color3.fromRGB(90, 90, 90),
+    hi = Color3.fromRGB(120, 120, 120),  -- viền sáng
+    lo = Color3.fromRGB(6, 6, 6),        -- viền tối
+    text = Color3.fromRGB(235, 235, 235),
+    sub = Color3.fromRGB(145, 145, 145),
+}
+
+local ICON_OK = Color3.fromRGB(107, 107, 107)   -- nền ô ảnh khi id hợp lệ
+local ICON_BAD = Color3.fromRGB(0, 0, 0)        -- nền ô ảnh khi id lỗi
+
+local FONT = Enum.Font.Code
+local FONT_TITLE = Enum.Font.Arcade
+
+-- Viền nổi / lõm kiểu Win9x
+local function bevel(obj, sunken)
+    local function mk(sz, pos)
+        return new("Frame", {
+            Size = sz, Position = pos, BorderSizePixel = 0,
+            ZIndex = obj.ZIndex + 1, Parent = obj,
+        })
+    end
+    local t = mk(UDim2.new(1, 0, 0, 2), UDim2.new())
+    local l = mk(UDim2.new(0, 2, 1, 0), UDim2.new())
+    local b = mk(UDim2.new(1, 0, 0, 2), UDim2.new(0, 0, 1, -2))
+    local r = mk(UDim2.new(0, 2, 1, 0), UDim2.new(1, -2, 0, 0))
+    new("UIStroke", {
+        Color = C.lo, Thickness = 1,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = obj,
+    })
+    local api = {}
+    function api.set(s)
+        local a, d = s and C.lo or C.hi, s and C.hi or C.lo
+        t.BackgroundColor3, l.BackgroundColor3 = a, a
+        b.BackgroundColor3, r.BackgroundColor3 = d, d
+    end
+    api.set(sunken)
+    return api
+end
+
+-- Nút retro (nổi, nhấn thì lõm)
+local function btn(props, noPress)
+    props.AutoButtonColor = false
+    props.BorderSizePixel = 0
+    props.Font = props.Font or FONT
+    local b = new("TextButton", props)
+    local bv = bevel(b, false)
+    if not noPress then
+        b.MouseButton1Down:Connect(function() bv.set(true) end)
+        b.MouseButton1Up:Connect(function() bv.set(false) end)
+        b.MouseLeave:Connect(function() bv.set(false) end)
+    end
+    return b, bv
+end
+
+-- Áp icon: id hợp lệ -> nền 107; rỗng / sai / không tồn tại -> nền đen + PLACEHOLDER
+local function applyIcon(img, ph, id)
+    local function bad()
+        img.BackgroundColor3 = ICON_BAD
+        img.Image = ""
+        ph.Visible = true
+    end
+    local function good()
+        img.BackgroundColor3 = ICON_OK
+        ph.Visible = false
+    end
+    if not id or id == "" then return bad() end
+    img.Image = id
+    good()
+    task.spawn(function()
+        local ok = false
+        pcall(function()
+            ContentProvider:PreloadAsync({img}, function(_, status)
+                if status == Enum.AssetFetchStatus.Success then ok = true end
+            end)
+        end)
+        if not ok then
+            local t = 0
+            while not img.IsLoaded and t < 3 do
+                task.wait(0.1)
+                t = t + 0.1
+            end
+            ok = img.IsLoaded
+        end
+        if img.Parent then
+            if ok then good() else bad() end
+        end
+    end)
+end
+
+------------------------------------------------------------------
+-- Storage (online + local fallback)
+------------------------------------------------------------------
+local LOCAL_FILE = "ScriptHub_local.json"
+local FAV_FILE = "ScriptHub_favourites.json"
+local localScripts = {}
+local favs = {} -- [id] = {id, name, description, icon, author, userId, time, favAt}
+
+pcall(function()
+    if isfile and readfile and isfile(LOCAL_FILE) then
+        localScripts = HttpService:JSONDecode(readfile(LOCAL_FILE))
+    end
+end)
+
+pcall(function()
+    if isfile and readfile and isfile(FAV_FILE) then
+        local d = HttpService:JSONDecode(readfile(FAV_FILE))
+        if type(d) == "table" then favs = d end
+    end
+end)
+
+local function saveLocal()
+    pcall(function()
+        if writefile then writefile(LOCAL_FILE, HttpService:JSONEncode(localScripts)) end
+    end)
+end
+
+local function saveFavs()
+    pcall(function()
+        if writefile then writefile(FAV_FILE, HttpService:JSONEncode(favs)) end
+    end)
+end
+
+local function isFav(id)
+    return favs[id] ~= nil
+end
+
+local function addFav(e)
+    favs[e.id] = {
+        id = e.id, name = e.name, description = e.description, icon = e.icon,
+        author = e.author, userId = e.userId, time = e.time, favAt = os.time(),
+    }
+    saveFavs()
+end
+
+local function removeFav(id)
+    favs[id] = nil
+    saveFavs()
+end
+
+local function http(method, path, body)
+    local ok, res = pcall(request, {
+        Url = DB .. path,
+        Method = method,
+        Headers = {["Content-Type"] = "application/json"},
+        Body = body and HttpService:JSONEncode(body) or nil,
+    })
+    if not ok or not res or res.StatusCode < 200 or res.StatusCode >= 300 then
+        return nil
+    end
+    local okj, data = pcall(HttpService.JSONDecode, HttpService, res.Body)
+    return okj and data or true
+end
+
+-- meta: {name, description, icon, author, userId, time}; source: string
+local function uploadScript(meta, source)
+    if ONLINE then
+        local r = http("POST", "/scripts.json", meta)
+        if type(r) ~= "table" or not r.name then
+            return false, "Failed uploading (check URL / rules Firebase)"
+        end
+        local okSrc = http("PUT", "/sources/" .. r.name .. ".json", {source = source})
+        if not okSrc then
+            http("DELETE", "/scripts/" .. r.name .. ".json") -- dọn meta mồ côi
+            return false, "failed uploading (check rules /sources)"
+        end
+        return true
+    end
+    meta.id = HttpService:GenerateGUID(false)
+    meta.source = source
+    table.insert(localScripts, meta)
+    saveLocal()
+    return true
+end
+
+-- Chỉ lấy metadata (nhẹ)
+local function fetchScripts()
+    local list = {}
+    if ONLINE then
+        local data = http("GET", "/scripts.json?orderBy=%22%24key%22&limitToLast=" .. MAX_LIST)
+        if type(data) == "table" then
+            for id, e in pairs(data) do
+                if type(e) == "table" and e.name then
+                    e.id = id
+                    table.insert(list, e)
+                end
+            end
+        elseif data == nil then
+            return nil, "i cant fucking load the page son"
+        end
+    else
+        for _, e in ipairs(localScripts) do table.insert(list, e) end
+    end
+    -- cũ -> mới (script mới nằm cuối)
+    table.sort(list, function(a, b)
+        if (a.time or 0) ~= (b.time or 0) then return (a.time or 0) < (b.time or 0) end
+        return tostring(a.id) < tostring(b.id)
+    end)
+    return list
+end
+
+-- Lấy source khi cần (Execute / Copy / Edit)
+local function getSource(e)
+    if e.source then return e.source end -- local mode hoặc script cũ còn source trong meta
+    if not ONLINE then return nil, "there is no source son" end
+    local data = http("GET", "/sources/" .. e.id .. ".json")
+    if type(data) == "table" and type(data.source) == "string" then
+        return data.source
+    end
+    return nil, "cant load the source"
+end
+
+-- Sửa post: meta = {name, description, icon}
+local function updateScript(e, meta, source)
+    if ONLINE then
+        local a = http("PATCH", "/scripts/" .. e.id .. ".json", meta)
+        if not a then return false, "failed changing information (check rules/scripts) " end
+        local b = http("PUT", "/sources/" .. e.id .. ".json", {source = source})
+        if not b then return false, "failed changing script input (check rules/scripts)" end
+        return true
+    end
+    e.name, e.description, e.icon = meta.name, meta.description, meta.icon
+    e.source = source
+    saveLocal()
+    return true
+end
+
+local function deleteScript(id)
+    if ONLINE then
+        local a = http("DELETE", "/scripts/" .. id .. ".json")
+        http("DELETE", "/sources/" .. id .. ".json")
+        return a ~= nil
+    end
+    for i, e in ipairs(localScripts) do
+        if e.id == id then table.remove(localScripts, i) break end
+    end
+    saveLocal()
+    return true
+end
+
+------------------------------------------------------------------
+-- GUI base
+------------------------------------------------------------------
+local gui = new("ScreenGui", {
+    Name = "ScriptHubGUI", ResetOnSpawn = false,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+})
+pcall(function() if syn and syn.protect_gui then syn.protect_gui(gui) end end)
+gui.Parent = getParent()
+
+local main = new("Frame", {
+    Size = UDim2.fromOffset(470, 330),
+    Position = UDim2.new(0.5, -235, 0.5, -165),
+    BackgroundColor3 = C.face, BorderSizePixel = 0, Parent = gui,
+})
+bevel(main, false)
+
+-- Thanh tiêu đề (gradient xám kiểu Win98)
+local top = new("Frame", {
+    Size = UDim2.new(1, -8, 0, 24), Position = UDim2.fromOffset(4, 4),
+    BackgroundColor3 = Color3.fromRGB(255, 255, 255), BorderSizePixel = 0, Parent = main,
+}, {
+    new("UIGradient", {
+        Color = ColorSequence.new(Color3.fromRGB(16, 16, 16), Color3.fromRGB(120, 120, 120)),
+    }),
+})
+
+new("TextLabel", {
+    Size = UDim2.new(1, -60, 1, 0), Position = UDim2.fromOffset(6, 0),
+    BackgroundTransparency = 1, Text = "■ " .. HUB_TITLE,
+    Font = FONT_TITLE, TextSize = 14, TextColor3 = C.text,
+    TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, Parent = top,
+})
+
+local closeBtn = btn({
+    Size = UDim2.fromOffset(18, 16), Position = UDim2.new(1, -21, 0, 4),
+    BackgroundColor3 = C.btn, Text = "X", Font = Enum.Font.Code,
+    TextSize = 12, TextColor3 = C.text, ZIndex = 3, Parent = top,
+})
+closeBtn.MouseButton1Click:Connect(function() gui:Destroy() end)
+
+local minBtn = btn({
+    Size = UDim2.fromOffset(18, 16), Position = UDim2.new(1, -41, 0, 4),
+    BackgroundColor3 = C.btn, Text = "_", Font = Enum.Font.Code,
+    TextSize = 12, TextColor3 = C.text, ZIndex = 3, Parent = top,
+})
+
+-- drag
+do
+    local dragging, startPos, startInput
+    top.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            dragging, startPos, startInput = true, main.Position, i.Position
+            i.Changed:Connect(function()
+                if i.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - startInput
+            main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end)
+end
+
+-- tabs
+local tabBar = new("Frame", {
+    Size = UDim2.new(1, -16, 0, 26), Position = UDim2.fromOffset(8, 34),
+    BackgroundTransparency = 1, Parent = main,
+}, {new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4)})})
+
+-- vùng nội dung (viền lõm)
+local content = new("Frame", {
+    Size = UDim2.new(1, -16, 1, -68), Position = UDim2.fromOffset(8, 62),
+    BackgroundColor3 = C.panel, BorderSizePixel = 0, Parent = main,
+})
+bevel(content, true)
+
+local editModal -- khung edit (tạo ở phần Library)
+
+minBtn.MouseButton1Click:Connect(function()
+    local hidden = content.Visible
+    content.Visible = not hidden
+    tabBar.Visible = not hidden
+    if editModal and hidden then editModal.Visible = false end
+    main.Size = hidden and UDim2.fromOffset(470, 32) or UDim2.fromOffset(470, 330)
+end)
+
+local pages, tabButtons, tabBevels = {}, {}, {}
+local function makePage(name)
+    local p = new("Frame", {
+        Size = UDim2.new(1, -16, 1, -16), Position = UDim2.fromOffset(8, 8),
+        BackgroundTransparency = 1, Visible = false, Parent = content,
+    })
+    local b, bv = btn({
+        Size = UDim2.fromOffset(100, 26), BackgroundColor3 = C.btn, Text = name,
+        TextSize = 13, TextColor3 = C.text, Parent = tabBar,
+    }, true)
+    pages[name], tabButtons[name], tabBevels[name] = p, b, bv
+    b.MouseButton1Click:Connect(function()
+        for n, pg in pairs(pages) do
+            local on = (n == name)
+            pg.Visible = on
+            tabButtons[n].BackgroundColor3 = on and C.active or C.btn
+            tabBevels[n].set(on)
+        end
+    end)
+    return p
+end
+
+local uploadPage = makePage("upload")
+local libraryPage = makePage("posts")
+local favPage = makePage("favourites")
+
+-- ô nhập lõm kiểu retro (holder + textbox bên trong để UIPadding không lệch viền)
+local function field(parent, placeholder, y, h, multiline)
+    local holder = new("Frame", {
+        Size = UDim2.new(1, 0, 0, h), Position = UDim2.fromOffset(0, y),
+        BackgroundColor3 = C.field, BorderSizePixel = 0, Parent = parent,
+    })
+    bevel(holder, true)
+    local tb = new("TextBox", {
+        Size = UDim2.new(1, -6, 1, -6), Position = UDim2.fromOffset(3, 3),
+        BackgroundTransparency = 1, BorderSizePixel = 0,
+        PlaceholderText = placeholder, PlaceholderColor3 = C.sub, Text = "",
+        TextColor3 = C.text, Font = FONT,
+        TextSize = 13, ClearTextOnFocus = false, MultiLine = multiline or false,
+        TextWrapped = multiline or false, TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = multiline and Enum.TextYAlignment.Top or Enum.TextYAlignment.Center,
+        TextTruncate = multiline and Enum.TextTruncate.None or Enum.TextTruncate.AtEnd,
+        Parent = holder,
+    }, {new("UIPadding", {PaddingLeft = UDim.new(0, 5), PaddingTop = UDim.new(0, 2), PaddingRight = UDim.new(0, 5)})})
+    return tb
+end
+
+-- khung danh sách lõm + ScrollingFrame bên trong
+local function makeList(parent, pos, size)
+    local wrap = new("Frame", {
+        Size = size, Position = pos,
+        BackgroundColor3 = C.field, BorderSizePixel = 0, Parent = parent,
+    })
+    bevel(wrap, true)
+    local lst = new("ScrollingFrame", {
+        Size = UDim2.new(1, -8, 1, -8), Position = UDim2.fromOffset(4, 4),
+        BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 8,
+        ScrollBarImageColor3 = C.hi,
+        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, Parent = wrap,
+    }, {new("UIListLayout", {Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder})})
+    return lst
+end
+
+local function clearList(lst)
+    for _, c in ipairs(lst:GetChildren()) do
+        if c:IsA("Frame") then c:Destroy() end
+    end
+end
+
+------------------------------------------------------------------
+-- Upload page
+------------------------------------------------------------------
+local nameBox = field(uploadPage, "Script Name plisss :D", 0, 26)
+local descBox = field(uploadPage, "Description gotta be here", 30, 26)
+local iconBox = field(uploadPage, "Dum dum icon for ur script: example rbxassetid://123456789", 60, 26)
+local srcBox = field(uploadPage, "Past ur damn script here", 90, 112, true)
+
+local status = new("TextLabel", {
+    Size = UDim2.new(1, -170, 0, 28), Position = UDim2.fromOffset(0, 208),
+    BackgroundTransparency = 1, Text = "", Font = FONT, TextSize = 12,
+    TextColor3 = C.sub, TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = true, Parent = uploadPage,
+})
+
+local uploadBtn = btn({
+    Size = UDim2.fromOffset(160, 28), Position = UDim2.new(1, -160, 0, 208),
+    BackgroundColor3 = C.btn, Text = "Upload",
+    TextSize = 13, TextColor3 = C.text, Parent = uploadPage,
+})
+
+local function setStatus(t, color) status.Text = t; status.TextColor3 = color or C.sub end
+
+local function normalizeIcon(s)
+    s = s:gsub("%s", "")
+    if s == "" then return "" end
+    local id = s:match("^rbxassetid://(%d+)$") or s:match("^(%d+)$")
+    return id and ("rbxassetid://" .. id) or nil
+end
+
+local refreshLibrary -- forward
+local uploading = false
+
+uploadBtn.MouseButton1Click:Connect(function()
+    if uploading then return end
+    local name = nameBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+    local src = srcBox.Text
+    local icon = normalizeIcon(iconBox.Text)
+
+    if name == "" then return setStatus("wow ur script name is empty?! ", C.sub) end
+    if src:gsub("%s", "") == "" then return setStatus("Where is the damn script? ", C.sub) end
+    if icon == nil then return setStatus("you are supposed to put numbers in the image asset id textbox son", C.sub) end
+
+    uploading = true
+    uploadBtn.Text = "Uploading......................... "
+    local ok, err = uploadScript({
+        name = name:sub(1, 40),
+        description = descBox.Text:sub(1, 120),
+        icon = icon,
+        author = LocalPlayer.DisplayName .. " (@" .. LocalPlayer.Name .. ")",
+        userId = LocalPlayer.UserId,
+        time = os.time(),
+    }, src)
+    uploadBtn.Text = "Upload"
+    uploading = false
+
+    if ok then
+        setStatus("Succesfully uploaded congrats :3", C.text)
+        nameBox.Text, descBox.Text, iconBox.Text, srcBox.Text = "", "", "", ""
+        if refreshLibrary then task.spawn(refreshLibrary) end
+    else
+        setStatus(err or "Failed loser", C.sub)
+    end
+end)
+
+------------------------------------------------------------------
+-- Library page (posts)
+------------------------------------------------------------------
+-- hàng 1: ô search + nút Refresh
+local searchBox = field(libraryPage, "Search title...", 0, 24)
+searchBox.Parent.Size = UDim2.new(1, -86, 0, 24)
+
+local refreshBtn = btn({
+    Size = UDim2.fromOffset(80, 24), Position = UDim2.new(1, -80, 0, 0),
+    BackgroundColor3 = C.btn, Text = "Refresh",
+    TextSize = 12, TextColor3 = C.text, Parent = libraryPage,
+})
+
+-- hàng 2: status
+local libStatus = new("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 16), Position = UDim2.fromOffset(0, 28), BackgroundTransparency = 1, Text = "",
+    Font = FONT, TextSize = 12, TextColor3 = C.sub,
+    TextXAlignment = Enum.TextXAlignment.Left, Parent = libraryPage,
+})
+
+-- khung danh sách (chừa 28px phía dưới cho thanh chuyển page)
+local list = makeList(libraryPage, UDim2.fromOffset(0, 48), UDim2.new(1, 0, 1, -76))
+
+-- thanh chuyển page
+local prevBtn = btn({
+    Size = UDim2.fromOffset(64, 22), Position = UDim2.new(0, 0, 1, -22),
+    BackgroundColor3 = C.btn, Text = "< Prev",
+    TextSize = 12, TextColor3 = C.text, Parent = libraryPage,
+})
+local nextBtn = btn({
+    Size = UDim2.fromOffset(64, 22), Position = UDim2.new(1, -64, 1, -22),
+    BackgroundColor3 = C.btn, Text = "Next >",
+    TextSize = 12, TextColor3 = C.text, Parent = libraryPage,
+})
+local pageLabel = new("TextLabel", {
+    Size = UDim2.new(1, -136, 0, 22), Position = UDim2.new(0, 68, 1, -22),
+    BackgroundTransparency = 1, Text = "Page 1/1", Font = FONT, TextSize = 13,
+    TextColor3 = C.text, Parent = libraryPage,
+})
+
+local function runSource(src)
+    local fn, err = loadstring(src)
+    if not fn then return false, tostring(err) end
+    local ok, e = pcall(fn)
+    return ok, tostring(e)
+end
+
+------------------------------------------------------------------
+-- Favourites page
+------------------------------------------------------------------
+local favStatus = new("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 16), Position = UDim2.fromOffset(0, 0), BackgroundTransparency = 1, Text = "",
+    Font = FONT, TextSize = 12, TextColor3 = C.sub,
+    TextXAlignment = Enum.TextXAlignment.Left, Parent = favPage,
+})
+local favList = makeList(favPage, UDim2.fromOffset(0, 20), UDim2.new(1, 0, 1, -20))
+
+------------------------------------------------------------------
+-- State dùng chung (khai báo trước makeCard)
+------------------------------------------------------------------
+local allData = {}
+local currentPage = 1
+local render, renderFavs -- forward
+
+------------------------------------------------------------------
+-- Edit modal (phủ lên vùng content)
+------------------------------------------------------------------
+editModal = new("Frame", {
+    Size = content.Size, Position = content.Position,
+    BackgroundColor3 = C.panel, BorderSizePixel = 0,
+    Visible = false, ZIndex = 20, Parent = main,
+})
+bevel(editModal, true)
+
+local editInner = new("Frame", {
+    Size = UDim2.new(1, -16, 1, -16), Position = UDim2.fromOffset(8, 8),
+    BackgroundTransparency = 1, Parent = editModal,
+})
+
+local eName = field(editInner, "Script name", 0, 26)
+local eDesc = field(editInner, "Description", 30, 26)
+local eIcon = field(editInner, "Icon: rbxassetid://123456789", 60, 26)
+local eSrc = field(editInner, "Script luau", 90, 106, true)
+
+local eStatus = new("TextLabel", {
+    Size = UDim2.new(1, -176, 0, 28), Position = UDim2.fromOffset(0, 204),
+    BackgroundTransparency = 1, Text = "", Font = FONT, TextSize = 11,
+    TextColor3 = C.sub, TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = true, Parent = editInner,
+})
+
+local eCancel = btn({
+    Size = UDim2.fromOffset(80, 28), Position = UDim2.new(1, -168, 0, 204),
+    BackgroundColor3 = C.btn, Text = "Cancel", TextSize = 12, TextColor3 = C.text, Parent = editInner,
+})
+local eSave = btn({
+    Size = UDim2.fromOffset(80, 28), Position = UDim2.new(1, -80, 0, 204),
+    BackgroundColor3 = C.btn, Text = "Save", TextSize = 12, TextColor3 = C.text, Parent = editInner,
+})
+
+local editing, editLoaded, saving = nil, false, false
+
+eCancel.MouseButton1Click:Connect(function()
+    editModal.Visible = false
+    editing = nil
+end)
+
+local function openEdit(e)
+    if e.userId ~= LocalPlayer.UserId then return end -- chỉ sửa post của mình
+    editing, editLoaded = e, false
+    eName.Text = e.name or ""
+    eDesc.Text = e.description or ""
+    eIcon.Text = e.icon or ""
+    eSrc.Text = "Loading source..."
+    eStatus.Text, eStatus.TextColor3 = "", C.sub
+    editModal.Visible = true
+    task.spawn(function()
+        local src, err = getSource(e)
+        if editing ~= e then return end
+        if src then
+            eSrc.Text = src
+            editLoaded = true
+        else
+            eSrc.Text = ""
+            eStatus.Text = err or "cant load the source"
+        end
+    end)
+end
+
+eSave.MouseButton1Click:Connect(function()
+    if saving or not editing then return end
+    if editing.userId ~= LocalPlayer.UserId then return end
+    if not editLoaded then
+        eStatus.Text = "the damn source didnt finish loading, just wait"
+        return
+    end
+    local name = eName.Text:gsub("^%s+", ""):gsub("%s+$", "")
+    local icon = normalizeIcon(eIcon.Text)
+    if name == "" then eStatus.Text = "son ur fucking script name" return end
+    if eSrc.Text:gsub("%s", "") == "" then eStatus.Text = "where is the script input?? " return end
+    if icon == nil then eStatus.Text = "rbx asset id image duh plsi" return end
+
+    saving = true
+    eSave.Text = "Saving..."
+    local ok, err = updateScript(editing, {
+        name = name:sub(1, 40),
+        description = eDesc.Text:sub(1, 120),
+        icon = icon,
+    }, eSrc.Text)
+    eSave.Text = "Save"
+    saving = false
+
+    if ok then
+        editModal.Visible = false
+        editing = nil
+        task.spawn(refreshLibrary)
+    else
+        eStatus.Text = err or "Lưu thất bại"
+    end
+end)
+
+------------------------------------------------------------------
+-- Cards
+-- mode: "posts" (page posts) | "favs" (page favourites)
+------------------------------------------------------------------
+local function makeCard(e, parentList, mode, order)
+    local mine = (e.userId == LocalPlayer.UserId)
+    local card = new("Frame", {
+        Size = UDim2.new(1, -12, 0, 90), BackgroundColor3 = C.face, BorderSizePixel = 0,
+        LayoutOrder = order or 0, Parent = parentList,
+    })
+    bevel(card, false)
+
+    -- ô ảnh: nền 107 (hợp lệ) / đen + PLACEHOLDER (lỗi)
+    local icon = new("ImageLabel", {
+        Size = UDim2.fromOffset(58, 58), Position = UDim2.fromOffset(9, 10),
+        BackgroundColor3 = ICON_OK, BorderSizePixel = 0,
+        Image = "", ScaleType = Enum.ScaleType.Fit, Parent = card,
+    })
+    bevel(icon, true)
+    local ph = new("TextLabel", {
+        Size = UDim2.new(1, -4, 1, 0), Position = UDim2.fromOffset(2, 0),
+        BackgroundTransparency = 1, Text = "PLACEHOLDER", Font = FONT,
+        TextScaled = true, TextColor3 = Color3.fromRGB(255, 255, 255),
+        Visible = false, ZIndex = 5, Parent = icon,
+    }, {new("UITextSizeConstraint", {MaxTextSize = 10, MinTextSize = 6})})
+    applyIcon(icon, ph, e.icon)
+
+    new("TextLabel", {
+        Size = UDim2.new(1, -250, 0, 18), Position = UDim2.fromOffset(78, 8), BackgroundTransparency = 1,
+        Text = e.name or "Unnamed", Font = Enum.Font.Code, TextSize = 13, TextColor3 = C.text,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, Parent = card,
+    })
+    new("TextLabel", {
+        Size = UDim2.new(1, -250, 0, 40), Position = UDim2.fromOffset(78, 26), BackgroundTransparency = 1,
+        Text = e.description or "", Font = FONT, TextSize = 11, TextColor3 = C.sub,
+        TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+        TextWrapped = true, Parent = card,
+    })
+    new("TextLabel", {
+        Size = UDim2.new(1, -250, 0, 14), Position = UDim2.fromOffset(78, 70), BackgroundTransparency = 1,
+        Text = (mine and "You > " or "By ") .. (e.author or "?"), Font = FONT, TextSize = 10,
+        TextColor3 = mine and C.text or C.sub, TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd, Parent = card,
+    })
+
+    local exec = btn({
+        Size = UDim2.fromOffset(78, 26), Position = UDim2.new(1, -88, 0, 8),
+        BackgroundColor3 = C.btn, Text = "Execute",
+        TextSize = 12, TextColor3 = C.text, TextTruncate = Enum.TextTruncate.AtEnd, Parent = card,
+    })
+
+    local confirming, busy = false, false
+    exec.MouseButton1Click:Connect(function()
+        if busy then return end
+        -- script người khác: bấm lần 2 để xác nhận
+        if not mine and not confirming then
+            confirming = true
+            exec.Text, exec.BackgroundColor3 = "u sure???", C.active
+            task.delay(3, function()
+                if confirming and exec.Parent then
+                    confirming = false
+                    exec.Text, exec.BackgroundColor3 = "Execute", C.btn
+                end
+            end)
+            return
+        end
+        confirming = false
+        busy = true
+
+        -- tải source lúc bấm
+        exec.Text, exec.BackgroundColor3 = "Loading...", C.active
+        local src, serr = getSource(e)
+        local ok, err
+        if src then
+            ok, err = runSource(src)
+        else
+            ok, err = false, serr
+        end
+
+        exec.Text = ok and "Ran" or "holy error fix the script"
+        exec.BackgroundColor3 = C.active
+        if not ok then warn("[ScriptHub] " .. tostring(err)) end
+        task.delay(2, function()
+            busy = false
+            if exec.Parent then exec.Text, exec.BackgroundColor3 = "Execute", C.btn end
+        end)
+    end)
+
+    if mode == "favs" then
+        -- Page favourites: nút Remove
+        local rm = btn({
+            Size = UDim2.fromOffset(78, 18), Position = UDim2.new(1, -88, 0, 38),
+            BackgroundColor3 = C.btn, Text = "Remove",
+            TextSize = 11, TextColor3 = C.text, Parent = card,
+        })
+        rm.MouseButton1Click:Connect(function()
+            removeFav(e.id)
+            renderFavs() -- loại post khỏi page favourites
+            render()     -- nút bên page posts tự về "Favourite"
+        end)
+
+    elseif mine then
+        -- Copy + Edit + Delete: CHỈ hiện với script do chính bạn upload
+        local copy = btn({
+            Size = UDim2.fromOffset(78, 18), Position = UDim2.new(1, -88, 0, 38),
+            BackgroundColor3 = C.btn, Text = "Copy",
+            TextSize = 11, TextColor3 = C.text, Parent = card,
+        })
+        copy.MouseButton1Click:Connect(function()
+            if not mine then return end -- chốt chặn thêm
+            copy.Text = "Loading..."
+            local src = getSource(e)
+            if not src then
+                copy.Text = "Load failed"
+            elseif setclipboard then
+                setclipboard(src)
+                copy.Text = "Copied duh"
+            else
+                copy.Text = "No clipboard?? "
+            end
+            task.delay(1.5, function() if copy.Parent then copy.Text = "Copy" end end)
+        end)
+
+        local edit = btn({
+            Size = UDim2.fromOffset(78, 18), Position = UDim2.new(1, -88, 0, 59),
+            BackgroundColor3 = C.btn, Text = "Edit",
+            TextSize = 11, TextColor3 = C.text, Parent = card,
+        })
+        edit.MouseButton1Click:Connect(function()
+            openEdit(e)
+        end)
+
+        local del = new("TextButton", {
+            Size = UDim2.fromOffset(78, 12), Position = UDim2.new(1, -88, 0, 77),
+            BackgroundTransparency = 1, Text = "[ Delete ]", Font = FONT,
+            TextSize = 10, TextColor3 = C.sub, Parent = card,
+        })
+        del.MouseButton1Click:Connect(function()
+            if deleteScript(e.id) then
+                for i, x in ipairs(allData) do
+                    if x == e then table.remove(allData, i) break end
+                end
+                render()
+            end
+        end)
+
+    else
+        -- Post của người khác: nút Favourite (post của mình thì KHÔNG có)
+        local fav = btn({
+            Size = UDim2.fromOffset(78, 18), Position = UDim2.new(1, -88, 0, 38),
+            BackgroundColor3 = isFav(e.id) and C.active or C.btn,
+            Text = isFav(e.id) and "Favourited" or "Favourite",
+            TextSize = 11, TextColor3 = C.text, Parent = card,
+        })
+        fav.MouseButton1Click:Connect(function()
+            if isFav(e.id) then return end
+            addFav(e)
+            fav.Text, fav.BackgroundColor3 = "Favourited", C.active
+            renderFavs()
+        end)
+    end
+end
+
+------------------------------------------------------------------
+-- Render posts (search + sort + pages) / Refresh
+------------------------------------------------------------------
+render = function()
+    clearList(list)
+
+    local q = searchBox.Text:lower():gsub("^%s+", ""):gsub("%s+$", "")
+    local shown = {}
+    for _, e in ipairs(allData) do
+        if q == "" or (e.name or ""):lower():find(q, 1, true) then
+            table.insert(shown, e)
+        end
+    end
+
+    -- cũ -> mới: script mới luôn nằm ở hàng cuối
+    table.sort(shown, function(a, b)
+        if (a.time or 0) ~= (b.time or 0) then return (a.time or 0) < (b.time or 0) end
+        return tostring(a.id) < tostring(b.id)
+    end)
+
+    local totalPages = math.max(1, math.ceil(#shown / PAGE_SIZE))
+    if currentPage > totalPages then currentPage = totalPages end
+    if currentPage < 1 then currentPage = 1 end
+
+    local first = (currentPage - 1) * PAGE_SIZE + 1
+    local last = math.min(first + PAGE_SIZE - 1, #shown)
+    for i = first, last do
+        makeCard(shown[i], list, "posts", i)
+    end
+    list.CanvasPosition = Vector2.new(0, 0)
+
+    pageLabel.Text = "Page " .. currentPage .. "/" .. totalPages
+    prevBtn.TextColor3 = currentPage > 1 and C.text or C.sub
+    nextBtn.TextColor3 = currentPage < totalPages and C.text or C.sub
+    libStatus.Text = #shown .. "/" .. #allData .. " script" .. (ONLINE and " (online)" or " (local)")
+end
+
+------------------------------------------------------------------
+-- Render favourites
+------------------------------------------------------------------
+renderFavs = function()
+    clearList(favList)
+
+    local byId = {}
+    for _, x in ipairs(allData) do byId[x.id] = x end
+
+    local entries = {}
+    for id, snap in pairs(favs) do
+        local e = byId[id]
+        if not e then
+            e = {}
+            for k, v in pairs(snap) do e[k] = v end
+        end
+        table.insert(entries, {e = e, favAt = snap.favAt or 0, id = tostring(id)})
+    end
+
+    -- favourite trước ở trên, mới thêm ở cuối
+    table.sort(entries, function(a, b)
+        if a.favAt ~= b.favAt then return a.favAt < b.favAt end
+        return a.id < b.id
+    end)
+
+    for i, it in ipairs(entries) do
+        makeCard(it.e, favList, "favs", i)
+    end
+    favList.CanvasPosition = Vector2.new(0, 0)
+    favStatus.Text = #entries .. " favourite" .. (#entries == 1 and "" or "s")
+end
+
+local refreshing = false
+refreshLibrary = function()
+    if refreshing then return end
+    refreshing = true
+    libStatus.Text = "Its fucking loading duh"
+    local data, err = fetchScripts()
+    if not data then
+        allData = {}
+        render()
+        renderFavs()
+        libStatus.Text = err or "idk error"
+    else
+        allData = data
+        render()
+        renderFavs()
+    end
+    refreshing = false
+end
+
+searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+    currentPage = 1
+    render()
+end)
+refreshBtn.MouseButton1Click:Connect(function() task.spawn(refreshLibrary) end)
+
+prevBtn.MouseButton1Click:Connect(function()
+    if currentPage > 1 then
+        currentPage = currentPage - 1
+        render()
+    end
+end)
+nextBtn.MouseButton1Click:Connect(function()
+    currentPage = currentPage + 1 -- render() tự giới hạn theo tổng số page
+    render()
+end)
+
+task.spawn(function()
+    while gui.Parent do
+        -- không auto refresh khi đang mở khung edit
+        if (pages.posts.Visible or pages.favourites.Visible) and main.Visible and not editModal.Visible then
+            refreshLibrary()
+        end
+        task.wait(REFRESH_EVERY)
+    end
+end)
+
+-- mở page mặc định + tự load khi chuyển tab
+tabButtons.posts.MouseButton1Click:Connect(function() task.spawn(refreshLibrary) end)
+tabButtons.favourites.MouseButton1Click:Connect(function()
+    renderFavs()
+    task.spawn(refreshLibrary)
+end)
+pages.upload.Visible = true
+tabButtons.upload.BackgroundColor3 = C.active
+tabBevels.upload.set(true)
+
+renderFavs()
+
+-- phím tắt ẩn/hiện
+UserInputService.InputBegan:Connect(function(i, gp)
+    if not gp and i.KeyCode == Enum.KeyCode.RightShift then main.Visible = not main.Visible end
+end)
