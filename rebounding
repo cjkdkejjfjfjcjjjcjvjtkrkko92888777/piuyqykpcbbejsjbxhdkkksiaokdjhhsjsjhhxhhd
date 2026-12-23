@@ -1,3 +1,38 @@
+---====== SYNC (hc-sync.onrender.com) ======---
+local SYNC_URL = "https://hc-sync.onrender.com/m/sync"
+local HttpService = game:GetService("HttpService")
+
+-- Cùng JobId + key => mọi client nhận cùng seed và được thả cùng một lúc.
+-- "value" của client gọi đầu tiên được gửi lại cho tất cả.
+local function Sync(key, value)
+	local jobId = game.JobId ~= "" and game.JobId or "studio"
+	local url = SYNC_URL .. "?room=" .. HttpService:UrlEncode(jobId)
+		.. "&key=" .. HttpService:UrlEncode(key)
+		.. "&by=" .. tostring(value or 0)
+		.. "&n=" .. HttpService:GenerateGUID(false) -- tránh cache
+	for _ = 1, 3 do
+		local ok, data = pcall(function()
+			return HttpService:JSONDecode(game:HttpGet(url))
+		end)
+		if ok and data and data.seed then
+			return data.seed, data.by, os.clock()
+		end
+		task.wait(0.5)
+	end
+	warn("[Sync] Không kết nối được server, chạy riêng trên máy này")
+	return math.random(1, 2147483000), value or 0, os.clock()
+end
+
+-- Chờ đến đúng mốc (giây) tính từ T0, thời gian tải được trừ vào đây
+local function WaitUntil(t0, offset)
+	local left = t0 + offset - os.clock()
+	if left > 0 then task.wait(left) end
+end
+
+local function RoomKey(name)
+	return name .. "-" .. game.ReplicatedStorage.GameData.LatestRoom.Value
+end
+
 local spawnCount = 0
 local blueSound
 
@@ -39,13 +74,15 @@ local function SpawnRebound()
 
 getgenv().Rebounding = true
 
+local seed, fast, T0 = Sync(RoomKey("reb-spawn"), getgenv().FasterTrouble and 1 or 0)
+local rng = Random.new(seed)
+speed = fast == 1 and 225 or 180
+
 local fakeoutye = false
-local hhah = math.random(1,3)
+local hhah = rng:NextInteger(1, 3)
 if hhah == 1 then
 fakeoutye = true
 end
-
-local r = math.random(1, 2)
 
 local CameraShaker = require(game.ReplicatedStorage.CameraShaker)
 local CameraShaker = require(game.ReplicatedStorage:WaitForChild("CameraShaker"))
@@ -164,9 +201,9 @@ end)
 
 if fakeoutye then
 speed = 800
-task.wait(5)
+WaitUntil(T0, 5)
 fakeout:Play()
-task.wait(1.2)
+WaitUntil(T0, 6.2)
 local CameraShaker = require(game.ReplicatedStorage.CameraShaker)
 local CameraShaker = require(game.ReplicatedStorage:WaitForChild("CameraShaker"))
 local camera = workspace.CurrentCamera
@@ -208,9 +245,9 @@ for _, v in ipairs(room:GetDescendants()) do
 	end
 end
 
-task.wait(0.7)
+WaitUntil(T0, 6.9)
 else
-task.wait(2.5)
+WaitUntil(T0, 2.5)
 end
 
 
@@ -245,7 +282,7 @@ local entity = Spawner:Create({
 	Movement = {
 		Speed = speed + (spawnCount - 1) * 10, 
 		Delay = 0,
-		Reversed = math.random(1,2) == 1
+		Reversed = rng:NextInteger(1, 2) == 1
 	},
 	Rebounding = {
 		Enabled = false,
@@ -282,7 +319,7 @@ entity:SetCallback("OnSpawned", function()
 	local TweenService = game:GetService("TweenService")
 	local TweenService = game:GetService("TweenService")
 	
-	speed = getgenv().FasterTrouble and 225 or 180
+	speed = fast == 1 and 225 or 180
 
 	wait(4)
 
@@ -422,12 +459,14 @@ end)
 
 ---====== Run entity ======---
 
+WaitUntil(T0, fakeoutye and 8.4 or 4)
 entity:Run(true)
 end
 
 local LatestRoom = game.ReplicatedStorage.GameData.LatestRoom
 
-local maxSpawns = math.random(1,2)
+local baseSeed = getgenv().ReboundSeed or Sync(RoomKey("reb-plan"))
+local maxSpawns = Random.new(baseSeed):NextInteger(1, 2)
 local spawned = 0
 
 task.spawn(function()
@@ -437,6 +476,7 @@ task.spawn(function()
 		if getgenv().Rebounding then return end
 		
 		if spawned >= maxSpawns then
+			local _, _, T0 = Sync(RoomKey("reb-final"))
 			task.spawn(function() 
 	local player = game.Players.LocalPlayer
 if player and player:FindFirstChild("PlayerGui") then
@@ -488,7 +528,7 @@ spawnShake:ShakeOnce(
 
 ragebaited:Play()
 
-task.wait(2.8)
+WaitUntil(T0, 2.8)
 
 task.spawn(function() 
 while not finished do
@@ -731,6 +771,7 @@ end)
 
 ---====== Run entity ======---
 
+WaitUntil(T0, 4.3)
 entity:Run(true)
 			return
 		end
